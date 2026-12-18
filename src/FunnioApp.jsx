@@ -9,7 +9,7 @@ import {
   Sparkles, Check, Menu, Star, Home as HomeIcon, PieChart, Target, Pencil,
   Upload, Loader2, ClipboardPaste, FileUp, Trash, Trophy, Medal, Flag, Settings2,
   Copy, Rocket, Linkedin, Globe, Megaphone, Building2, UserPlus, MoreHorizontal, ArrowUpRight, Send,
-  Repeat, Lock, DollarSign, Info, LayoutGrid, List as ListIcon,
+  Repeat, Lock, DollarSign, Info, LayoutGrid, List as ListIcon, RotateCcw,
 } from "lucide-react";
 
 // ════════════════════════════════════════════════════════════════════════
@@ -447,6 +447,8 @@ const seedMeetings = [
 // ════════════════════════════════════════════════════════════════════════
 
 const LEADS_KEY = "leads:v5";
+// Lixeira: lead excluído vai pra cá (com data e quem excluiu) em vez de sumir de vez
+const DELETED_LEADS_KEY = "deletedLeads:v1";
 const MEETINGS_KEY = "meetings:v2";
 const SDRS_KEY = "sdrs:v1";
 const WEEKLY_GOAL_KEY = "weeklyGoal:v1";
@@ -5813,6 +5815,7 @@ const MENU_SECTIONS = [
   { key: "conquistados", label: "Conquistados", icon: CheckImgIcon },
   { key: "comissoes", label: "Comissões", icon: DollarSign },
   { key: "desatendidos", label: "Negociações antigas", icon: Clock },
+  { key: "excluidos", label: "Leads excluídos", icon: Trash2 },
   { key: "semana", label: "Abordar essa semana", icon: Target },
   { key: "acoes", label: "Próximas ações", icon: Bell },
   { key: "scripts", label: "Scripts", icon: ClipboardList },
@@ -8353,7 +8356,44 @@ export default function CRM({ authMembers = [], onSyncMemberAvatar, currentUserI
       setChatLoading(false);
     }
   };
-  const deleteLead = (id) => { setLeads((prev) => prev.filter((l) => l.id !== id)); setSelected(null); };
+  // ─── Lixeira de leads ───
+  // Excluir não apaga mais de vez: o lead vai pra "Leads excluídos" (menu lateral), de onde dá pra restaurar.
+  // Cada mudança relê a lixeira salva antes de gravar, pra não apagar o que outra pessoa excluiu ao mesmo tempo.
+  const [deletedLeads, setDeletedLeads] = useState([]);
+  useEffect(() => { let alive = true; loadData(DELETED_LEADS_KEY, []).then((d) => { if (alive) setDeletedLeads(Array.isArray(d) ? d : []); }); return () => { alive = false; }; }, []);
+  const mutateDeleted = async (fn) => {
+    const current = await loadData(DELETED_LEADS_KEY, []);
+    const next = fn(Array.isArray(current) ? current : []);
+    await saveData(DELETED_LEADS_KEY, next);
+    setDeletedLeads(next);
+  };
+  const deleteLead = (id) => {
+    const lead = allLeads.find((l) => l.id === id);
+    if (lead) {
+      const entry = { ...lead, deletedAt: new Date().toISOString(), deletedBy: currentUserName || "" };
+      mutateDeleted((cur) => [entry, ...cur.filter((x) => x.id !== id)]);
+    }
+    setLeads((prev) => prev.filter((l) => l.id !== id));
+    setSelected(null);
+    setToast("Lead movido para Leads excluídos (menu lateral)");
+  };
+  const restoreDeletedLead = (entry) => {
+    const { deletedAt, deletedBy, recovered, recoveredFrom, lastActivity, ...rest } = entry;
+    const base = {
+      stage: "Apresentação", feedback: "", status: "Atendido", contactName: "", email: "", phone: "", whatsapp: "",
+      hasWhatsapp: false, hasEmail: false, hasPhone: false, phase: "none", temperature: "warm", lastContact: null,
+      nextAction: null, weekDone: false, weekTag: null, superAttention: false, wonDate: null, dealValue: null,
+      dealType: "unico", contractPeriod: "mensal", origin: "", createdAt: new Date().toISOString(), notes: [],
+    };
+    const restored = recovered ? { ...base, ...rest, feedback: `Restaurado da lixeira (dados parciais, vindos de ${recoveredFrom || "histórico"})` } : { ...base, ...rest };
+    setLeads((prev) => (prev.some((l) => l.id === restored.id) ? prev : [restored, ...prev]));
+    mutateDeleted((cur) => cur.filter((x) => x.id !== entry.id));
+    setToast(`${entry.company} voltou para a lista de leads`);
+  };
+  const purgeDeletedLead = (entry) => {
+    if (!window.confirm(`Excluir "${entry.company}" de vez? Isso não pode ser desfeito.`)) return;
+    mutateDeleted((cur) => cur.filter((x) => x.id !== entry.id));
+  };
   // Toda vez que um lead vai ser marcado "feito" na semana, exige um resumo escrito do contato -
   // guarda o alvo aqui até o SDR confirmar (ou cancelar) no painel de resumo.
   const [weekDoneSummaryTarget, setWeekDoneSummaryTarget] = useState(null); // { leadId, via } | null
@@ -8576,9 +8616,13 @@ export default function CRM({ authMembers = [], onSyncMemberAvatar, currentUserI
   const bulkDeleteLeads = (ids) => {
     if (!ids.length) return;
     const idSet = new Set(ids);
+    // também vão pra lixeira (Leads excluídos), dá pra restaurar depois
+    const when = new Date().toISOString();
+    const entries = allLeads.filter((l) => idSet.has(l.id)).map((l) => ({ ...l, deletedAt: when, deletedBy: currentUserName || "" }));
+    if (entries.length) mutateDeleted((cur) => [...entries, ...cur.filter((x) => !idSet.has(x.id))]);
     setLeads((prev) => prev.filter((l) => !idSet.has(l.id)));
     if (selected && idSet.has(selected.id)) setSelected(null);
-    setToast(`${ids.length} lead${ids.length === 1 ? "" : "s"} excluído${ids.length === 1 ? "" : "s"}`);
+    setToast(`${ids.length} lead${ids.length === 1 ? "" : "s"} movido${ids.length === 1 ? "" : "s"} para Leads excluídos`);
   };
   const bulkUpdateLeads = (ids, patch) => {
     if (!ids.length || !Object.keys(patch).length) return;
@@ -10577,6 +10621,53 @@ export default function CRM({ authMembers = [], onSyncMemberAvatar, currentUserI
           )}
 
           {/* ═══════════════════ CONQUISTADOS (deals fechados) ═══════════════════ */}
+          {view === "excluidos" && (() => {
+            const visible = (isOwner ? deletedLeads : deletedLeads.filter((d) => (d.owner || "") === currentUserName || (d.deletedBy || "") === currentUserName))
+              .slice().sort((a, b) => String(b.deletedAt || b.lastActivity || "").localeCompare(String(a.deletedAt || a.lastActivity || "")));
+            const fmt = (iso) => { if (!iso) return ""; const d = new Date(iso); return isNaN(d) ? "" : d.toLocaleDateString("pt-BR", { day: "2-digit", month: "2-digit", year: "numeric" }); };
+            return (
+              <>
+                <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 16, flexWrap: "wrap" }}>
+                  <button className="lgb" onClick={() => setView("dashboard")} style={{ width: 40, height: 40, borderRadius: "50%", color: "#475569", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center" }}><ArrowLeft size={18} /></button>
+                  <div style={{ flex: 1, minWidth: 160 }}>
+                    <h1 style={{ fontFamily: "inherit", fontSize: 28, fontWeight: 800, margin: 0, color: "#14141a" }}>Leads excluídos</h1>
+                    <div style={{ fontSize: 14.5, color: "#475569", fontWeight: 600 }}>{visible.length} {visible.length === 1 ? "lead" : "leads"} na lixeira · toque em Restaurar pra trazer de volta</div>
+                  </div>
+                </div>
+                {visible.length === 0 ? (
+                  <div className="lg" style={{ borderRadius: 22, padding: "32px 20px", textAlign: "center", color: "#475569", fontSize: 15.5 }}>Nenhum lead excluído.</div>
+                ) : (
+                  <div style={{ display: "grid", gap: 10 }}>
+                    {visible.map((d) => (
+                      <div key={d.id} className="lg" style={{ borderRadius: 18, padding: "14px 16px", display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+                        <div style={{ flex: 1, minWidth: 180 }}>
+                          <div style={{ fontSize: 17, fontWeight: 800, color: "#14141a" }}>{d.company || "Sem nome"}</div>
+                          <div style={{ fontSize: 14, color: "#475569", marginTop: 2 }}>
+                            {d.owner ? `Responsável: ${d.owner}` : "Sem responsável"}
+                            {d.deletedAt ? ` · Excluído em ${fmt(d.deletedAt)}${d.deletedBy ? ` por ${d.deletedBy}` : ""}` : d.lastActivity ? ` · Última atividade em ${fmt(d.lastActivity)}` : ""}
+                          </div>
+                          {d.recovered && (
+                            <span style={{ display: "inline-block", marginTop: 6, background: "#facc15", color: "#3d2e00", borderRadius: 999, padding: "3px 10px", fontSize: 12.5, fontWeight: 800 }}>
+                              Excluído antes da lixeira · só nome e responsável
+                            </span>
+                          )}
+                        </div>
+                        <button className="lg-primary" onClick={() => restoreDeletedLead(d)} style={{ display: "flex", alignItems: "center", gap: 6, padding: "9px 16px", borderRadius: 999, fontSize: 14.5, fontWeight: 700, cursor: "pointer" }}>
+                          <RotateCcw size={15} /> Restaurar
+                        </button>
+                        {isOwner && (
+                          <button className="lgb" onClick={() => purgeDeletedLead(d)} style={{ display: "flex", alignItems: "center", gap: 6, padding: "9px 14px", borderRadius: 999, fontSize: 14, fontWeight: 700, color: "#dc2626", cursor: "pointer" }}>
+                            <Trash2 size={15} /> Excluir de vez
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </>
+            );
+          })()}
+
           {view === "conquistados" && (
             <>
               <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 16, flexWrap: "wrap" }}>
